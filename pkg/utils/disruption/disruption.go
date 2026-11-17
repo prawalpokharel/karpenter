@@ -130,6 +130,17 @@ func EvictionCost(ctx context.Context, p *corev1.Pod) float64 {
 	return lo.Clamp(cost, -10.0, 10.0)
 }
 
+// IsFreeByPriorityOnly reports that the pod has no positive eviction cost only because of its priority.
+// Without the priority term its cost would be above zero, so nothing on the pod says it is free to disrupt.
+func IsFreeByPriorityOnly(ctx context.Context, p *corev1.Pod) bool {
+	if p.Spec.Priority == nil || EvictionCost(ctx, p) > 0 {
+		return false
+	}
+	withoutPriority := p.DeepCopy()
+	withoutPriority.Spec.Priority = nil
+	return EvictionCost(ctx, withoutPriority) > 0
+}
+
 func ReschedulingCost(ctx context.Context, pods []*corev1.Pod) float64 {
 	cost := 0.0
 	for _, p := range pods {

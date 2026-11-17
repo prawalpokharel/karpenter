@@ -19,6 +19,7 @@ package disruption_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -1100,6 +1101,25 @@ var _ = Describe("Pod Eviction Cost", func() {
 			}},
 		})
 		Expect(cost).To(BeNumerically(">", standardPodCost))
+	})
+	It("should not consider a pod free by priority only when its disruptionCost is positive", func() {
+		Expect(disruptionutils.IsFreeByPriorityOnly(ctx, &corev1.Pod{})).To(BeFalse())
+		Expect(disruptionutils.IsFreeByPriorityOnly(ctx, &corev1.Pod{
+			Spec: corev1.PodSpec{Priority: new(int32(-1))},
+		})).To(BeFalse())
+	})
+	It("should consider a pod free by priority only when a low priority takes its disruptionCost to zero", func() {
+		Expect(disruptionutils.IsFreeByPriorityOnly(ctx, &corev1.Pod{
+			Spec: corev1.PodSpec{Priority: new(int32(math.MinInt32))},
+		})).To(BeTrue())
+	})
+	It("should not consider a pod free by priority only when its disruption-cost annotation already makes it free", func() {
+		Expect(disruptionutils.IsFreeByPriorityOnly(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				v1.DisruptionCostAnnotationKey: "-1000000000",
+			}},
+			Spec: corev1.PodSpec{Priority: new(int32(math.MinInt32))},
+		})).To(BeFalse())
 	})
 })
 

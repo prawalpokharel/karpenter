@@ -88,6 +88,8 @@ type Candidate struct {
 	DisruptionCost    float64
 	reschedulablePods []*corev1.Pod
 	hasPodBlockers    bool
+	// hasPodsFreeByPriorityOnly is true when a reschedulable pod has no positive eviction cost only because of its priority.
+	hasPodsFreeByPriorityOnly bool
 
 	// Price is this candidate's hourly price from the NodeClaimPriceProvider, or 0 if it's unknown.
 	// Precomputed at creation to avoid repeated offering lookups.
@@ -142,9 +144,12 @@ func (c *Candidate) OwnedByStaticNodePool() bool {
 // IsEmpty reports that no pod contributes positive reschedule disruption cost.
 // A node with running pods whose eviction costs all clamp to zero is Empty under
 // this definition; the Empty disruption reason and Empty budgets govern its
-// deletion through the Emptiness method.
+// deletion through the Emptiness method. Priority alone doesn't make a node
+// Empty: a node with a pod whose cost is zero only because of its low priority
+// is left to consolidation, which checks where the pod can go before removing
+// the node. WhenEmpty pools never remove such a node.
 func (c *Candidate) IsEmpty() bool {
-	return c.RescheduleDisruptionCost <= disruptionutils.PerNodeBaseDisruptionCost
+	return c.RescheduleDisruptionCost <= disruptionutils.PerNodeBaseDisruptionCost && !c.hasPodsFreeByPriorityOnly
 }
 
 func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events.Recorder, clk clock.Clock, node *state.StateNode, pdbs pdb.Limits,
@@ -219,6 +224,9 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		zone:              node.Labels()[corev1.LabelTopologyZone],
 		reschedulablePods: reschedulable,
 		hasPodBlockers:    hasPodBlockers,
+		hasPodsFreeByPriorityOnly: lo.ContainsBy(reschedulable, func(p *corev1.Pod) bool {
+			return disruptionutils.IsFreeByPriorityOnly(ctx, p)
+		}),
 		// We get the disruption cost from all pods in the candidate, not just the reschedulable pods
 		DisruptionCost:           disruptionutils.ReschedulingCost(ctx, pods) * disruptionutils.LifetimeRemaining(clk, nodePool, node.NodeClaim),
 		Price:                    price,
