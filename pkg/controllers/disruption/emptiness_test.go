@@ -18,6 +18,7 @@ limitations under the License.
 package disruption_test
 
 import (
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -894,6 +896,35 @@ var _ = Describe("Emptiness", func() {
 			Expect(cmds).To(HaveLen(0))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
+		DescribeTable("should ignore nodes whose pods have a low priority",
+			func(priority int32) {
+				// the API server resolves spec.priority from the PriorityClass, so the pod has to reference one
+				priorityClass := &schedulingv1.PriorityClass{
+					ObjectMeta: metav1.ObjectMeta{Name: test.RandomName()},
+					Value:      priority,
+				}
+				DeferCleanup(func() {
+					ExpectDeleted(ctx, env.Client, priorityClass)
+				})
+				pod := test.Pod(test.PodOptions{PriorityClassName: priorityClass.Name})
+				ExpectApplied(ctx, env.Client, priorityClass, nodeClaim, node, nodePool, pod)
+				ExpectManualBinding(ctx, env.Client, pod, node)
+				Expect(ExpectExists(ctx, env.Client, pod).Spec.Priority).To(HaveValue(Equal(priority)))
+
+				// inform cluster state about nodes and nodeclaims
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// There should be no commands in the queue
+				cmds := queue.GetCommands()
+				Expect(cmds).To(HaveLen(0))
+				ExpectExists(ctx, env.Client, nodeClaim)
+			},
+			Entry("priority -1", int32(-1)),
+			// at -2^25 and below, priority alone takes the pod's disruption cost to zero
+			Entry("priority -2^25", int32(-(1<<25))),
+			Entry("the lowest priority", int32(math.MinInt32)),
+		)
 	})
 	Context("Static NodePool", func() {
 		It("should not consolidate static NodePool nodes", func() {
