@@ -104,6 +104,12 @@ func (e *Emptiness) ComputeCommands(ctx context.Context, disruptionBudgetMapping
 		}
 		return []Command{}, err
 	}
+	for _, candidate := range validCmd.Candidates {
+		// A node can be empty by disruption cost and still run pods. Say so, since those pods are about to be evicted.
+		if len(candidate.reschedulablePods) > 0 {
+			e.recorder.Publish(disruptionevents.EmptyWithPods(candidate.Node, candidate.NodeClaim, len(candidate.reschedulablePods))...)
+		}
+	}
 	return []Command{validCmd}, nil
 }
 

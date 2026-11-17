@@ -34,6 +34,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -382,6 +383,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
 			ExpectNotFound(ctx, env.Client, nodeClaim, node)
+			Expect(recorder.Calls(events.EmptyWithPods)).To(Equal(0))
 		})
 		It("can delete empty and drifted nodes", func() {
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
@@ -783,6 +785,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
 			ExpectNotFound(ctx, env.Client, nodeClaim, node)
+			// one event on the node and one on the nodeclaim say that pods are being evicted
+			Expect(recorder.Calls(events.EmptyWithPods)).To(Equal(2))
 		})
 		It("should ignore nodes where only some pods have no disruption cost", func() {
 			podWithoutCost := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{

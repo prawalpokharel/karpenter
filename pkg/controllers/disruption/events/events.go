@@ -125,6 +125,28 @@ func Unconsolidatable(node *corev1.Node, nodeClaim *v1.NodeClaim, msg string) []
 	}
 }
 
+// EmptyWithPods is an event that informs the user that a NodeClaim/Node combination is being removed as empty
+// while it still runs reschedulable pods, because none of those pods has a positive disruption cost
+func EmptyWithPods(node *corev1.Node, nodeClaim *v1.NodeClaim, pods int) []events.Event {
+	msg := fmt.Sprintf("Node is treated as empty, %d pod(s) with no positive disruption cost (from pod priority or cost annotations) will be evicted", pods)
+	return []events.Event{
+		{
+			InvolvedObject: node,
+			Type:           corev1.EventTypeNormal,
+			Reason:         events.EmptyWithPods,
+			Message:        msg,
+			DedupeValues:   []string{string(node.UID)},
+		},
+		{
+			InvolvedObject: nodeClaim,
+			Type:           corev1.EventTypeNormal,
+			Reason:         events.EmptyWithPods,
+			Message:        msg,
+			DedupeValues:   []string{string(nodeClaim.UID)},
+		},
+	}
+}
+
 // Blocked is an event that informs the user that a NodeClaim/Node combination is blocked on deprovisioning
 // due to the state of the NodeClaim/Node or due to some state of the pods that are scheduled to the NodeClaim/Node
 func Blocked(node *corev1.Node, nodeClaim *v1.NodeClaim, msg string) (evs []events.Event) {
