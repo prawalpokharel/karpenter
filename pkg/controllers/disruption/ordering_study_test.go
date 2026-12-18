@@ -342,42 +342,45 @@ type studyCommandLog struct {
 }
 
 type studyResult struct {
-	Scenario              string            `json:"scenario"`
-	Seed                  int64             `json:"seed"`
-	Arm                   string            `json:"arm"`
-	Replicate             int               `json:"replicate"`
-	HorizonMin            float64           `json:"horizon_min"`
-	CostDollars           float64           `json:"cost_dollars"`
-	StartCostPerHour      float64           `json:"start_cost_per_hour"`
-	FinalCostPerHour      float64           `json:"final_cost_per_hour"`
-	StartNodes            int               `json:"start_nodes"`
-	EndNodes              int               `json:"end_nodes"`
-	StartPods             int               `json:"start_pods"`
-	PodsEvicted           int               `json:"pods_evicted"`
-	CriticalPodsEvicted   int               `json:"critical_pods_evicted"`
-	PodsEvicted2Plus      int               `json:"pods_evicted_2plus"`
-	PodsUnplaced          int               `json:"pods_unplaced"`
-	CriticalOutages       int               `json:"critical_outages"`
-	CriticalOutageSeconds float64           `json:"critical_outage_seconds"`
-	PDBStalledCommands    int               `json:"pdb_stalled_commands"`
-	PDBBlockedNodeMinutes float64           `json:"pdb_blocked_node_minutes"`
-	Commands              int               `json:"commands"`
-	CommandsByReason      map[string]int    `json:"commands_by_reason"`
-	NodesDisrupted        int               `json:"nodes_disrupted"`
-	Simulations           int64             `json:"simulations"`
-	Loops                 int               `json:"loops"`
-	Timeouts              int               `json:"timeouts"`
-	SimWallSeconds        float64           `json:"sim_wall_seconds"`
-	DriftedTotal          int               `json:"drifted_total"`
-	DriftedResolved       int               `json:"drifted_resolved"`
-	DriftedLeft           int               `json:"drifted_left"`
-	DriftResolveMeanMin   float64           `json:"drift_resolve_mean_min"`
-	DriftResolveMaxMin    float64           `json:"drift_resolve_max_min"`
-	DriftLeftMaxAgeMin    float64           `json:"drift_left_max_age_min"`
-	PendingAtEnd          int               `json:"pending_at_end"`
-	WallSeconds           float64           `json:"wall_seconds"`
-	CostCurve             [][2]float64      `json:"cost_curve"`
-	CommandLog            []studyCommandLog `json:"command_log"`
+	Scenario              string         `json:"scenario"`
+	Seed                  int64          `json:"seed"`
+	Arm                   string         `json:"arm"`
+	Replicate             int            `json:"replicate"`
+	HorizonMin            float64        `json:"horizon_min"`
+	CostDollars           float64        `json:"cost_dollars"`
+	StartCostPerHour      float64        `json:"start_cost_per_hour"`
+	FinalCostPerHour      float64        `json:"final_cost_per_hour"`
+	StartNodes            int            `json:"start_nodes"`
+	EndNodes              int            `json:"end_nodes"`
+	StartPods             int            `json:"start_pods"`
+	PodsEvicted           int            `json:"pods_evicted"`
+	CriticalPodsEvicted   int            `json:"critical_pods_evicted"`
+	PodsEvicted2Plus      int            `json:"pods_evicted_2plus"`
+	PodsUnplaced          int            `json:"pods_unplaced"`
+	CriticalOutages       int            `json:"critical_outages"`
+	CriticalOutageSeconds float64        `json:"critical_outage_seconds"`
+	PDBStalledCommands    int            `json:"pdb_stalled_commands"`
+	PDBBlockedNodeMinutes float64        `json:"pdb_blocked_node_minutes"`
+	Commands              int            `json:"commands"`
+	CommandsByReason      map[string]int `json:"commands_by_reason"`
+	NodesDisrupted        int            `json:"nodes_disrupted"`
+	Simulations           int64          `json:"simulations"`
+	Loops                 int            `json:"loops"`
+	Timeouts              int            `json:"timeouts"`
+	SimWallSeconds        float64        `json:"sim_wall_seconds"`
+	DriftedTotal          int            `json:"drifted_total"`
+	DriftedResolved       int            `json:"drifted_resolved"`
+	DriftedLeft           int            `json:"drifted_left"`
+	DriftResolveMeanMin   float64        `json:"drift_resolve_mean_min"`
+	DriftResolveMaxMin    float64        `json:"drift_resolve_max_min"`
+	DriftLeftMaxAgeMin    float64        `json:"drift_left_max_age_min"`
+	PendingAtEnd          int            `json:"pending_at_end"`
+	// TierLastShare is, for tier-rule arms, the mean share of a walk's candidates placed in the last tier.
+	TierLastShare float64 `json:"tier_last_share"`
+	tierWalks     int
+	WallSeconds   float64           `json:"wall_seconds"`
+	CostCurve     [][2]float64      `json:"cost_curve"`
+	CommandLog    []studyCommandLog `json:"command_log"`
 }
 
 type studyScheduled struct {
@@ -1194,6 +1197,7 @@ type studyCand struct {
 	rdc      float64
 	pods     int
 	critical int
+	system   int // pods in the system-cluster-critical or system-node-critical priority classes
 	tight    int
 	util     float64
 	entropy  float64
@@ -1226,6 +1230,9 @@ func (r *studyRun) describe(ctx context.Context, c *disruption.Candidate) *study
 	for _, p := range pods {
 		if p.Spec.Priority != nil && *p.Spec.Priority >= studyCriticalPriority {
 			sc.critical++
+		}
+		if p.Spec.PriorityClassName == "system-cluster-critical" || p.Spec.PriorityClassName == "system-node-critical" {
+			sc.system++
 		}
 		owners[p.Labels[studyAppLabel]]++
 		if si, ok := r.svcIndex(p.Labels[studyAppLabel]); ok {
@@ -1283,11 +1290,17 @@ func studyMinMax(xs []float64) func(float64) float64 {
 //	U-STRAW    the #3141 strawman: Price x (1 - utilization) - lambda x disruption, lambda in $/h per pod
 //	U-BLAST    SavingsRatio with +10 per critical pod and +5 per pod whose PDB allows at most one disruption
 //	U-TIER     SavingsRatio, with nodes hosting any critical pod after all others
+//	U-TIERX    U-TIER with a broader "critical": a system priority class name, priority >= 1,000,000, or a PDB
+//	           that currently allows at most one disruption
 //	U-FEWPODS  fewest reschedulable pods first; U-RANDOM is a seeded shuffle
 //	C-*        Price / (1 + 10 x) for one normalized node signal x: critical pods (GOV), entropy of the owning
 //	           services (ENT), share of each service's replicas on the node (CONC), or their mean (CEI)
+//
+// A -CURSOR suffix on any arm adds the persistent cursor: the walk resumes after the candidates evaluated in
+// earlier loops instead of restarting at the top, and starts over once every candidate has been evaluated.
 func (r *studyRun) order(cands []*studyCand) []*studyCand {
-	arm := r.arm
+	cursor := strings.HasSuffix(r.arm, "-CURSOR")
+	arm := strings.TrimSuffix(r.arm, "-CURSOR")
 	driftClass := !strings.HasPrefix(arm, "D-BONUS")
 	lambda := lo.SumBy(cands, func(c *studyCand) float64 { return c.price }) / math.Max(1, float64(lo.SumBy(cands, func(c *studyCand) int { return max(1, c.pods) })))
 	nCrit := studyMinMax(lo.Map(cands, func(c *studyCand, _ int) float64 { return float64(c.critical) }))
@@ -1307,6 +1320,11 @@ func (r *studyRun) order(cands []*studyCand) []*studyCand {
 			if c.critical > 0 {
 				c.class = 1
 			}
+		case "U-TIERX":
+			c.score = sr
+			if c.critical > 0 || c.system > 0 || c.tight > 0 {
+				c.class = 1
+			}
 		case "U-FEWPODS":
 			c.score, c.score2 = -float64(c.pods), c.price
 		case "U-RANDOM":
@@ -1319,7 +1337,7 @@ func (r *studyRun) order(cands []*studyCand) []*studyCand {
 			c.score = c.price / (1 + 10*nConc(c.conc))
 		case "C-CEI":
 			c.score = c.price / (1 + 10*(nCrit(float64(c.critical))+nEnt(c.entropy)+nConc(c.conc))/3)
-		default: // U-SR, U-SR-M1, U-SR-CURSOR, D-BONUS, D-DEADLINE
+		default: // U-SR, U-SR-M1, D-BONUS, D-DEADLINE
 			c.score = sr
 		}
 	}
@@ -1357,7 +1375,7 @@ func (r *studyRun) order(cands []*studyCand) []*studyCand {
 		}
 		return a.seq < b.seq
 	})
-	if arm == "U-SR-CURSOR" {
+	if cursor {
 		fresh := lo.Filter(cands, func(c *studyCand, _ int) bool { return !r.evaluated[c.c.Name()] })
 		if len(fresh) == 0 {
 			r.evaluated = map[string]bool{}
@@ -1388,6 +1406,11 @@ func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disrup
 		cands = nil
 	}
 	described := r.order(lo.Map(cands, func(c *disruption.Candidate, _ int) *studyCand { return r.describe(ctx, c) }))
+	if base := strings.TrimSuffix(r.arm, "-CURSOR"); (base == "U-TIER" || base == "U-TIERX") && len(described) > 0 {
+		last := lo.CountBy(described, func(c *studyCand) bool { return c.class == 1 })
+		r.res.TierLastShare += (float64(last)/float64(len(described)) - r.res.TierLastShare) / float64(r.res.tierWalks+1)
+		r.res.tierWalks++
+	}
 	timeout := r.vclk.Now().Add(disruption.SingleNodeConsolidationTimeoutDuration)
 	timedOut, constrained := false, false
 	for _, sc := range described {
@@ -1395,7 +1418,7 @@ func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disrup
 			timedOut = true
 			break
 		}
-		if r.arm == "U-SR-CURSOR" {
+		if strings.HasSuffix(r.arm, "-CURSOR") {
 			r.evaluated[sc.c.Name()] = true
 		}
 		if budgets[sc.reason][sc.c.NodePool.Name] == 0 {
