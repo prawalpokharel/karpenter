@@ -378,9 +378,17 @@ type studyResult struct {
 	// TierLastShare is, for tier-rule arms, the mean share of a walk's candidates placed in the last tier.
 	TierLastShare float64 `json:"tier_last_share"`
 	tierWalks     int
-	WallSeconds   float64           `json:"wall_seconds"`
-	CostCurve     [][2]float64      `json:"cost_curve"`
-	CommandLog    []studyCommandLog `json:"command_log"`
+	// For the -GATED arm: passes over the non-critical tier started, times the critical tier opened, how many of
+	// those followed a pass that skipped a candidate for lack of budget, and commands and critical pods evicted
+	// by the walk of the critical tier.
+	GatePasses           int               `json:"gate_passes"`
+	GateOpens            int               `json:"gate_opens"`
+	GateOpensConstrained int               `json:"gate_opens_constrained"`
+	GateCommands         int               `json:"gate_commands"`
+	GateCriticalPods     int               `json:"gate_critical_pods"`
+	WallSeconds          float64           `json:"wall_seconds"`
+	CostCurve            [][2]float64      `json:"cost_curve"`
+	CommandLog           []studyCommandLog `json:"command_log"`
 }
 
 type studyScheduled struct {
@@ -429,7 +437,12 @@ type studyRun struct {
 	outageAt         map[int]time.Duration
 	sched            []studyScheduled
 	schedSeq         int
-	evaluated        map[string]bool // persistent cursor arm
+	evaluated        map[string]bool // persistent cursor and gated arms
+	passFound        bool            // gated arm: the current pass over the non-critical tier produced a command
+	passConstrained  bool            // gated arm: the current pass skipped a candidate for lack of budget
+	passState        time.Time       // gated arm: the cluster's consolidation state when the current pass started
+	passSkipped      int             // gated arm: candidates left out of this walk because earlier loops of the pass covered them
+	repoll           bool            // gated arm: nothing found, but part of the pass predates the last cluster change
 	res              studyResult
 	driftTimes       []float64
 	lastBlockedCount int
@@ -1112,7 +1125,7 @@ func (r *studyRun) loop() {
 			nextLoop = r.now
 			continue
 		}
-		if timedOut {
+		if timedOut || r.repoll {
 			nextLoop = r.now + studyPollPeriod
 			continue
 		}
@@ -1206,6 +1219,7 @@ type studyCand struct {
 	class    int
 	score    float64
 	score2   float64
+	phase    int // gated arm: 0 rest of the current pass, 1 start of the next pass, 2 critical tier
 }
 
 func (r *studyRun) describe(ctx context.Context, c *disruption.Candidate) *studyCand {
@@ -1298,9 +1312,12 @@ func studyMinMax(xs []float64) func(float64) float64 {
 //
 // A -CURSOR suffix on any arm adds the persistent cursor: the walk resumes after the candidates evaluated in
 // earlier loops instead of restarting at the top, and starts over once every candidate has been evaluated.
+//
+// U-TIER-GATED keeps that cursor over the non-critical tier only. The critical tier is walked, from its top, only
+// after a full pass over the non-critical tier has produced no command (see gatedOrder).
 func (r *studyRun) order(cands []*studyCand) []*studyCand {
 	cursor := strings.HasSuffix(r.arm, "-CURSOR")
-	arm := strings.TrimSuffix(r.arm, "-CURSOR")
+	arm := r.baseArm()
 	driftClass := !strings.HasPrefix(arm, "D-BONUS")
 	lambda := lo.SumBy(cands, func(c *studyCand) float64 { return c.price }) / math.Max(1, float64(lo.SumBy(cands, func(c *studyCand) int { return max(1, c.pods) })))
 	nCrit := studyMinMax(lo.Map(cands, func(c *studyCand, _ int) float64 { return float64(c.critical) }))
@@ -1384,7 +1401,59 @@ func (r *studyRun) order(cands []*studyCand) []*studyCand {
 		seen := lo.Filter(cands, func(c *studyCand, _ int) bool { return r.evaluated[c.c.Name()] })
 		cands = append(fresh, seen...)
 	}
+	if r.gated() {
+		cands = r.gatedOrder(cands)
+	}
 	return cands
+}
+
+func (r *studyRun) gated() bool { return strings.HasSuffix(r.arm, "-GATED") }
+
+// baseArm is the scoring rule of an arm, without its cursor suffix.
+func (r *studyRun) baseArm() string {
+	return strings.TrimSuffix(strings.TrimSuffix(r.arm, "-CURSOR"), "-GATED")
+}
+
+// startPass begins a new pass over the non-critical tier.
+func (r *studyRun) startPass() {
+	r.evaluated = map[string]bool{}
+	r.passFound, r.passConstrained = false, false
+	r.res.GatePasses++
+}
+
+// gatedOrder lays out one loop's walk for the gated arm. First come the candidates the current pass has not evaluated.
+// If the pass has found nothing so far, the critical tier follows. If it has found something, the next pass over the
+// non-critical tier follows, and the critical tier comes last, so it is reached only when this loop alone evaluated
+// every non-critical candidate without a command.
+func (r *studyRun) gatedOrder(cands []*studyCand) []*studyCand {
+	if len(cands) == 0 {
+		return cands
+	}
+	rest := lo.Filter(cands, func(c *studyCand, _ int) bool { return c.class < 1 })
+	critical := lo.Filter(cands, func(c *studyCand, _ int) bool { return c.class == 1 })
+	fresh := lo.Filter(rest, func(c *studyCand, _ int) bool { return !r.evaluated[c.c.Name()] })
+	// A pass also starts over when none of the candidates it evaluated are left, for example after their removal.
+	if r.res.GatePasses == 0 || (r.passFound && len(fresh) == len(rest)) || (len(fresh) == 0 && (r.passFound || len(critical) == 0)) {
+		r.startPass()
+		fresh = rest
+	}
+	if len(r.evaluated) == 0 {
+		r.passState = r.cluster.ConsolidationState()
+	}
+	walk := append([]*studyCand{}, fresh...)
+	r.passSkipped = len(rest) - len(fresh)
+	if r.passFound {
+		r.passSkipped = 0
+		next := lo.Filter(rest, func(c *studyCand, _ int) bool { return r.evaluated[c.c.Name()] })
+		for _, c := range next {
+			c.phase = 1
+		}
+		walk = append(walk, next...)
+	}
+	for _, c := range critical {
+		c.phase = 2
+	}
+	return append(walk, critical...)
 }
 
 func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disruption.Command, string, bool) {
@@ -1406,13 +1475,26 @@ func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disrup
 		cands = nil
 	}
 	described := r.order(lo.Map(cands, func(c *disruption.Candidate, _ int) *studyCand { return r.describe(ctx, c) }))
-	if base := strings.TrimSuffix(r.arm, "-CURSOR"); (base == "U-TIER" || base == "U-TIERX") && len(described) > 0 {
+	if base := r.baseArm(); (base == "U-TIER" || base == "U-TIERX") && !r.gated() && len(described) > 0 {
 		last := lo.CountBy(described, func(c *studyCand) bool { return c.class == 1 })
 		r.res.TierLastShare += (float64(last)/float64(len(described)) - r.res.TierLastShare) / float64(r.res.tierWalks+1)
 		r.res.tierWalks++
 	}
 	timeout := r.vclk.Now().Add(disruption.SingleNodeConsolidationTimeoutDuration)
 	timedOut, constrained := false, false
+	phase, loopEvaluated := 0, map[string]bool{}
+	passState, passSkipped := r.passState, r.passSkipped
+	r.repoll = false
+	found := func() {
+		if !r.gated() {
+			return
+		}
+		if phase < 2 {
+			r.passFound = true
+		} else {
+			r.res.GateCommands++
+		}
+	}
 	for _, sc := range described {
 		if r.vclk.Now().After(timeout) {
 			timedOut = true
@@ -1421,12 +1503,35 @@ func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disrup
 		if strings.HasSuffix(r.arm, "-CURSOR") {
 			r.evaluated[sc.c.Name()] = true
 		}
+		if r.gated() {
+			if sc.phase == 1 && phase < 1 {
+				r.startPass()
+			}
+			if sc.phase == 2 && phase < 2 {
+				for _, o := range described {
+					Expect(o.phase == 2 || loopEvaluated[o.c.Name()]).To(BeTrue(), "critical tier opened before the walk evaluated the rest")
+				}
+				Expect(r.passFound).To(BeFalse(), "critical tier opened after a pass that found a command")
+				r.res.GateOpens++
+				if r.passConstrained || constrained {
+					r.res.GateOpensConstrained++
+				}
+				r.startPass()
+			}
+			phase = sc.phase
+			if phase < 2 {
+				r.evaluated[sc.c.Name()] = true
+				loopEvaluated[sc.c.Name()] = true
+			}
+		}
 		if budgets[sc.reason][sc.c.NodePool.Name] == 0 {
 			constrained = true
+			r.passConstrained = r.passConstrained || phase < 2
 			continue
 		}
 		switch sc.reason {
 		case v1.DisruptionReasonEmpty:
+			found()
 			return []disruption.Command{{Candidates: []*disruption.Candidate{sc.c}}}, string(sc.reason), false
 		case v1.DisruptionReasonDrifted:
 			b := map[string]int{sc.c.NodePool.Name: budgets[sc.reason][sc.c.NodePool.Name]}
@@ -1434,17 +1539,25 @@ func (r *studyRun) decideUnified(ctx context.Context, multiAfter bool) ([]disrup
 			Expect(err).ToNot(HaveOccurred())
 			cmds = lo.Filter(cmds, func(c disruption.Command, _ int) bool { return c.Decision() != disruption.NoOpDecision })
 			if len(cmds) > 0 {
+				found()
 				return cmds, string(sc.reason), false
 			}
 		default:
 			cmd, err := r.single.ConsolidationGateForStudy(ctx, sc.c)
 			Expect(err).ToNot(HaveOccurred())
 			if cmd.Decision() != disruption.NoOpDecision {
+				found()
+				if phase == 2 {
+					r.res.GateCriticalPods += sc.critical
+				}
 				return []disruption.Command{cmd}, string(sc.reason), false
 			}
 		}
 	}
-	if !timedOut && !constrained && len(cands) > 0 {
+	// Gated arm: a walk that relied on candidates evaluated in earlier loops, before the cluster last changed, has not
+	// shown that nothing can be done now. Poll again instead of waiting for the next change.
+	r.repoll = r.gated() && !timedOut && len(described) > 0 && passSkipped > 0 && !passState.Equal(r.cluster.ConsolidationState())
+	if !timedOut && !constrained && !r.repoll && len(cands) > 0 {
 		r.unifiedState = r.cluster.ConsolidationState()
 	}
 	if multiAfter && !timedOut {
